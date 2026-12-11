@@ -31,6 +31,7 @@
 #include "../tools/shared/BreakpointSpec.hh"
 #include "../tools/shared/HitArgs.hh"
 #include "../tools/shared/StepTrace.hh"
+#include "../tools/shared/UptimeMath.hh"
 #include "linux/kernel/LinuxSyscalls.hh"
 #include "linux/kernel/LinuxSyscallsArm64.hh"
 
@@ -511,6 +512,43 @@ void test_hit_args() {
     CHECK_EQ(hit_args_json(a), std::string(",\"mode\":\"x86\",\"ret\":null,\"args\":[]"));
 }
 
+void test_uptime_math() {
+    using sectepe::ms_to_ticks_ceil;
+    using sectepe::ticks_to_ms;
+    using sectepe::uptime_verdict;
+
+    // 0x0FA00000 = 15.625 ms per tick (the usual 64 Hz clock).
+    const uint32_t m = 0x0FA00000;
+    CHECK_EQ(ticks_to_ms(0, m), 0ULL);
+    CHECK_EQ(ticks_to_ms(64, m), 1000ULL);
+    CHECK_EQ(ticks_to_ms(5760, m), 90000ULL); // a cold-booted guest, 1.5 min
+
+    // Pafish gensandbox_uptime: GetTickCount() < 720500 -> sandbox.
+    const uint64_t t = ms_to_ticks_ceil(720500, m);
+    CHECK(ticks_to_ms(t, m) >= 720500ULL);
+    CHECK(ticks_to_ms(t - 1, m) < 720500ULL);
+    CHECK_EQ(t, 46112ULL);
+
+    // Odd multiplier: still the smallest tick count reaching the target.
+    const uint32_t odd = 0x0F9FFFFF;
+    for (uint64_t ms : {1ULL, 999ULL, 720500ULL, 3600000ULL, 86400000ULL * 400}) {
+        const uint64_t k = ms_to_ticks_ceil(ms, odd);
+        CHECK(ticks_to_ms(k, odd) >= ms);
+        CHECK(ticks_to_ms(k - 1, odd) < ms);
+    }
+    // No overflow beyond 2^32 ticks (GetTickCount wraps, GetTickCount64 not).
+    CHECK_EQ(ticks_to_ms(1ULL << 40, m), (1ULL << 40) * 15625 / 1000);
+
+    // Verdicts: wrote 12 min over a 1.5 min uptime, waited 10 s.
+    const uint64_t before = 5760, written = 46112;
+    CHECK_EQ(uptime_verdict(before, written, written + 640, m, 10000), std::string("advanced"));
+    CHECK_EQ(uptime_verdict(before, written, before + 640, m, 10000),
+             std::string("snapped_back"));
+    // A bump no larger than the wait cannot tell the two apart.
+    CHECK_EQ(uptime_verdict(before, before + 64, before + 700, m, 10000),
+             std::string("inconclusive"));
+}
+
 int main() {
     test_linux_syscalls_x86_64();
     test_linux_syscalls_arm64();
@@ -522,6 +560,7 @@ int main() {
     test_step_classify_x86();
     test_step_decide();
     test_hit_args();
+    test_uptime_math();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << ": " << (g_checks - g_failures) << "/"
               << g_checks << " checks passed\n";
