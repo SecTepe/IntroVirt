@@ -660,11 +660,58 @@ class ExecFileTool final : public EventCallback {
  *   2. The fork's child shares the victim's comm, so its syscall events are
  *      delivered too; on the first event with task().pid() == child, inject
  *      execve(target, argv, envp). The child becomes the sample.
+ *
+ * Victim selection (--procname): the child inherits the victim's credentials,
+ * seccomp filter, cgroup and namespaces, so WHICH process hosts the fork
+ * decides how the sample runs. TaskFilter matches names by prefix in both
+ * directions (Windows needs that: "explorer" vs "explorer.exe"); on Linux that
+ * turned "-P systemd" into "any systemd-* daemon" -- systemd-udevd in the
+ * initramfs, or the non-root, systemd-hardened systemd-networkd/-resolved/
+ * -timesyncd. LinuxVictimMatcher therefore compares the comm EXACTLY (case-
+ * insensitive, cut to TASK_COMM_LEN-1 like the kernel does); a trailing '*'
+ * opts back into a prefix match (e.g. "zygote*" for zygote/zygote64). The
+ * TaskFilter keeps the stripped name as a cheap pre-filter only.
  */
+class LinuxVictimMatcher {
+  public:
+    // task_struct.comm is TASK_COMM_LEN (16) bytes including the NUL.
+    static constexpr size_t kCommMax = 15;
+
+    explicit LinuxVictimMatcher(const std::string& spec) {
+        name_ = boost::to_lower_copy(spec);
+        if (!name_.empty() && name_.back() == '*') {
+            prefix_ = true;
+            name_.pop_back();
+        }
+        if (name_.size() > kCommMax)
+            name_.resize(kCommMax);
+    }
+
+    // Name for the TaskFilter pre-filter ("" = no filter, any process).
+    const std::string& filter_name() const { return name_; }
+
+    bool matches(const std::string& comm) const {
+        if (name_.empty())
+            return !prefix_ || !comm.empty(); // "" = any; "*" = any named task
+        if (comm.empty())
+            return false; // task_struct read failed: never guess a victim
+        std::string c = boost::to_lower_copy(comm);
+        if (c.size() > kCommMax)
+            c.resize(kCommMax);
+        return prefix_ ? boost::starts_with(c, name_) : c == name_;
+    }
+
+  private:
+    std::string name_;
+    bool prefix_ = false;
+};
+
 class LinuxExecTool final : public EventCallback {
   public:
-    LinuxExecTool(std::string path, std::vector<std::string> argv, std::vector<std::string> envp)
-        : path_(std::move(path)), argv_(std::move(argv)), envp_(std::move(envp)) {}
+    LinuxExecTool(std::string path, std::vector<std::string> argv, std::vector<std::string> envp,
+                  LinuxVictimMatcher victim)
+        : path_(std::move(path)), argv_(std::move(argv)), envp_(std::move(envp)),
+          victim_(std::move(victim)) {}
 
     int result() const { return result_; }
 
@@ -677,6 +724,12 @@ class LinuxExecTool final : public EventCallback {
             return;
 
         if (phase_ == Phase::Fork) {
+            // The TaskFilter lets prefix look-alikes through; only the exact
+            // victim may host the fork.
+            if (!victim_.matches(event.task().process_name()))
+                return;
+            std::cout << "Victim " << event.task().process_name() << " pid "
+                      << event.task().pid() << '\n';
             const int64_t child = linux_guest::inject::inject_fork(event);
             if (child <= 0) {
                 std::cerr << "fork injection failed: " << child << '\n';
@@ -710,6 +763,7 @@ class LinuxExecTool final : public EventCallback {
     const std::string path_;
     const std::vector<std::string> argv_;
     const std::vector<std::string> envp_;
+    const LinuxVictimMatcher victim_;
     uint64_t child_pid_ = 0;
     int result_ = 1;
 };
@@ -729,11 +783,13 @@ static int run_linux_exec(Domain& domain, const std::string& target,
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"};
 
     // Host the fork in a named victim if given, else any process that syscalls.
-    if (procname_set)
-        domain.task_filter().add_name(process_name);
+    // The matcher does the exact comparison; the TaskFilter only pre-filters.
+    LinuxVictimMatcher victim(procname_set ? process_name : std::string());
+    if (!victim.filter_name().empty())
+        domain.task_filter().add_name(victim.filter_name());
 
     domain.intercept_system_calls(true);
-    LinuxExecTool tool(target, argv, envp);
+    LinuxExecTool tool(target, argv, envp, victim);
     domain.poll(tool);
     return tool.result();
 }
@@ -758,7 +814,7 @@ int main(int argc, char** argv) {
       ("nowindow,n", "Do not create a window for the new process")
       ("admin", "Run as a privileged process. Removes default value for --procname.")
       ("timeout,T", po::value<unsigned int>(&timeout)->default_value(0), "A timeout after which we exit. 0 for infinite.")
-      ("procname,P", po::value<std::string>(&process_name)->default_value("explorer"), "The name of a process to hijack")
+      ("procname,P", po::value<std::string>(&process_name)->default_value("explorer"), "The name of a process to hijack (Linux: exact comm, trailing '*' = prefix)")
       ("syscall,S", "Monitor system calls executed by the new process")
       ("no-flush", "Don't flush the output buffer after each event")
       ("json", "Output JSON format")
